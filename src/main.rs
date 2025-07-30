@@ -41,7 +41,7 @@ fn save_logs(logs: &PomodoroLog) {
 
 fn annotate_task(task_id: &str, annotation: &str) {
     let timestamp = Local::now().format("%Y-%m-%d %H:%M").to_string();
-    let full_annotation = format!("Pomodoro {}: \n{}", timestamp, annotation);
+    let full_annotation = format!("🍅 Pomodoro {}: \n{}", timestamp, annotation);
 
     let result = Command::new("task")
         .args(&[task_id, "annotate", &full_annotation])
@@ -72,15 +72,9 @@ fn start_pomodoro() {
     let mut choice = String::new();
     io::stdin().read_line(&mut choice).unwrap();
 
-    let duration = match choice.trim() {
-        "1" => {
-            println!("\n🍅 Pomodoro started! Focus for 25 minutes...");
-            POMODORO_DURATION_25
-        }
-        "2" => {
-            println!("\n🍅 Pomodoro started! Focus for 45 minutes...");
-            POMODORO_DURATION_45
-        }
+    let (duration_secs, duration_mins) = match choice.trim() {
+        "1" => (POMODORO_DURATION_25, 25),
+        "2" => (POMODORO_DURATION_45, 45),
         "3" => {
             print!("Enter duration in minutes: ");
             io::stdout().flush().unwrap();
@@ -89,26 +83,40 @@ fn start_pomodoro() {
             io::stdin().read_line(&mut custom_input).unwrap();
 
             match custom_input.trim().parse::<u64>() {
-                Ok(minutes) if minutes > 0 => {
-                    println!("\n🍅 Pomodoro started! Focus for {} minutes...", minutes);
-                    minutes * 60
-                }
+                Ok(minutes) if minutes > 0 => (minutes * 60, minutes),
                 _ => {
                     println!("Invalid duration. Using 25 minutes default.");
-                    println!("\n🍅 Pomodoro started! Focus for 25 minutes...");
-                    POMODORO_DURATION_25
+                    (POMODORO_DURATION_25, 25)
                 }
             }
         }
         _ => {
             println!("Invalid choice. Using 25 minutes default.");
-            println!("\n🍅 Pomodoro started! Focus for 25 minutes...");
-            POMODORO_DURATION_25
+            (POMODORO_DURATION_25, 25)
         }
     };
 
-    thread::sleep(Duration::from_secs(duration));
-    println!("\n⏰ Time's up!");
+    let start_time = Local::now();
+    let end_time = start_time + chrono::Duration::minutes(duration_mins as i64);
+
+    println!("\n🍅 Pomodoro started at {}!", start_time.format("%H:%M"));
+    println!("📅 Will end at {}", end_time.format("%H:%M"));
+    println!("⏱️  Focus for {} minutes...\n", duration_mins);
+
+    // Countdown timer
+    let mut remaining = duration_secs;
+    while remaining > 0 {
+        let mins = remaining / 60;
+        let secs = remaining % 60;
+
+        print!("\r⏱️  {:02}:{:02} remaining", mins, secs);
+        io::stdout().flush().unwrap();
+
+        thread::sleep(Duration::from_secs(1));
+        remaining -= 1;
+    }
+
+    println!("\n\n⏰ Time's up!");
 
     log_task();
 }
