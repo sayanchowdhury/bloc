@@ -1,21 +1,42 @@
 // bloc.rs
 
 use chrono::Local;
+use crossterm::{
+    cursor,
+    event::{self, Event, KeyCode, KeyEventKind},
+    execute,
+    style::Print,
+    terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen},
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     env,
     fs::{self, OpenOptions},
-    io::{self, Read, Write},
+    io::{self, Read, Stdout, Write},
     process::Command,
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tempfile::NamedTempFile;
 
 const LOG_FILE: &str = "pomodoro_log.json";
 const POMODORO_DURATION_25: u64 = 25 * 60; // 25 minutes
 const POMODORO_DURATION_45: u64 = 45 * 60; // 45 minutes
+const BIG_DIGITS: [[&str; 5]; 10] = [
+    ["  ___  ", " / _ \\ ", "| | | |", "| |_| |", " \\___/ "],
+    [" __ ", "/_ |", " | |", " | |", " |_|"],
+    [" ___  ", "|__ \\ ", "   ) |", "  / / ", " /_/  "],
+    [" ____  ", "|___ \\ ", "  __) |", " |__ < ", "|____/ "],
+    [" _  _   ", "| || |  ", "| || |_ ", "|__   _|", "   |_|  "],
+    [" _____ ", "| ____|", "| |__  ", "|___ \\ ", "|____/ "],
+    ["  __   ", " / /_  ", "| '_ \\ ", "| (_) |", " \\___/ "],
+    [" ______", "|____  |", "    / / ", "   / /  ", "  /_/   "],
+    ["  ___  ", " ( _ ) ", " / _ \\ ", "| (_) |", " \\___/ "],
+    ["  ___  ", " / _ \\ ", "| (_) |", " \\__, |", "   /_/ "],
+];
+const BIG_COLON: [&str; 5] = ["   ", " _ ", "(_)", " _ ", "(_)"];
+const BIG_SPACE: [&str; 5] = ["   ", "   ", "   ", "   ", "   "];
 
 #[derive(Serialize, Deserialize, Debug)]
 struct PomodoroEntry {
@@ -25,6 +46,37 @@ struct PomodoroEntry {
 }
 
 type PomodoroLog = HashMap<String, Vec<PomodoroEntry>>;
+
+struct TerminalSession;
+
+impl TerminalSession {
+    fn enter() -> io::Result<Self> {
+        terminal::enable_raw_mode()?;
+        let mut stdout = io::stdout();
+        if let Err(err) = execute!(stdout, EnterAlternateScreen, cursor::Hide) {
+            let _ = terminal::disable_raw_mode();
+            return Err(err);
+        }
+        Ok(Self)
+    }
+}
+
+impl Drop for TerminalSession {
+    fn drop(&mut self) {
+        let _ = terminal::disable_raw_mode();
+        let mut stdout = io::stdout();
+        let _ = execute!(stdout, LeaveAlternateScreen, cursor::Show);
+    }
+}
+
+#[derive(Clone, Copy)]
+enum MainMenuAction {
+    StartPomodoro,
+    ViewToday,
+    EditLogs,
+    ExportMarkdown,
+    Exit,
+}
 
 fn load_logs() -> PomodoroLog {
     if let Ok(data) = fs::read_to_string(LOG_FILE) {
@@ -63,65 +115,458 @@ fn annotate_task(task_id: &str, annotation: &str) {
     }
 }
 
-fn start_pomodoro() {
-    println!("\nChoose Pomodoro duration:");
-    println!("1. 25 minutes (traditional)");
-    println!("2. 45 minutes (extended)");
-    println!("3. Custom duration");
+fn interactive_main_menu() -> io::Result<MainMenuAction> {
+    let _session = TerminalSession::enter()?;
+    let mut stdout = io::stdout();
+    let options = [
+        ("Start Pomodoro", MainMenuAction::StartPomodoro),
+        ("View Today's Log", MainMenuAction::ViewToday),
+        ("Edit All Logs", MainMenuAction::EditLogs),
+        ("Export to Markdown", MainMenuAction::ExportMarkdown),
+        ("Exit", MainMenuAction::Exit),
+    ];
+    let mut selected = 0usize;
 
-    print!("> ");
-    io::stdout().flush().unwrap();
+    loop {
+        render_main_menu(&mut stdout, &options, selected)?;
 
-    let mut choice = String::new();
-    io::stdin().read_line(&mut choice).unwrap();
-
-    let (duration_secs, duration_mins) = match choice.trim() {
-        "1" => (POMODORO_DURATION_25, 25),
-        "2" => (POMODORO_DURATION_45, 45),
-        "3" => {
-            print!("Enter duration in minutes: ");
-            io::stdout().flush().unwrap();
-
-            let mut custom_input = String::new();
-            io::stdin().read_line(&mut custom_input).unwrap();
-
-            match custom_input.trim().parse::<u64>() {
-                Ok(minutes) if minutes > 0 => (minutes * 60, minutes),
-                _ => {
-                    println!("Invalid duration. Using 25 minutes default.");
-                    (POMODORO_DURATION_25, 25)
+        if event::poll(Duration::from_millis(200))? {
+            if let Event::Key(key) = event::read()? {
+                if key.kind != KeyEventKind::Press {
+                    continue;
+                }
+                match key.code {
+                    KeyCode::Up => {
+                        if selected == 0 {
+                            selected = options.len() - 1;
+                        } else {
+                            selected -= 1;
+                        }
+                    }
+                    KeyCode::Down => {
+                        selected = (selected + 1) % options.len();
+                    }
+                    KeyCode::Enter => return Ok(options[selected].1),
+                    KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('Q') => {
+                        return Ok(MainMenuAction::Exit);
+                    }
+                    _ => {}
                 }
             }
         }
-        _ => {
-            println!("Invalid choice. Using 25 minutes default.");
-            (POMODORO_DURATION_25, 25)
-        }
-    };
+    }
+}
 
-    let start_time = Local::now();
-    let end_time = start_time + chrono::Duration::minutes(duration_mins as i64);
+fn render_main_menu(
+    stdout: &mut Stdout,
+    options: &[(&str, MainMenuAction)],
+    selected: usize,
+) -> io::Result<()> {
+    let (cols, rows) = terminal::size()?;
+    execute!(stdout, cursor::MoveTo(0, 0), Clear(ClearType::All))?;
 
-    println!("\n🍅 Pomodoro started at {}!", start_time.format("%H:%M"));
-    println!("📅 Will end at {}", end_time.format("%H:%M"));
-    println!("⏱️  Focus for {} minutes...\n", duration_mins);
+    let title = "🍅 Pomodoro Logger";
+    let subtitle = "Use ↑/↓ to move • Enter to select • q to quit";
+    let option_width = options
+        .iter()
+        .map(|(label, _)| label.len() + 2)
+        .max()
+        .unwrap_or(0);
+    let mut block_width = title.len().max(subtitle.len()).max(option_width);
+    if block_width == 0 {
+        block_width = 1;
+    }
+    let anchor_x = cols.saturating_sub(block_width as u16) / 2;
+    let title_y = rows / 4;
+    execute!(stdout, cursor::MoveTo(anchor_x, title_y), Print(title))?;
+    execute!(
+        stdout,
+        cursor::MoveTo(anchor_x, title_y.saturating_add(2)),
+        Print(subtitle)
+    )?;
 
-    // Countdown timer
-    let mut remaining = duration_secs;
-    while remaining > 0 {
-        let mins = remaining / 60;
-        let secs = remaining % 60;
+    let mut start_row = rows / 2;
+    start_row = start_row.saturating_sub(options.len() as u16 / 2);
 
-        print!("\r⏱️  {:02}:{:02} remaining", mins, secs);
-        io::stdout().flush().unwrap();
-
-        thread::sleep(Duration::from_secs(1));
-        remaining -= 1;
+    for (index, (label, _)) in options.iter().enumerate() {
+        let indicator = if index == selected { "▶" } else { " " };
+        let line = format!("{} {}", indicator, label);
+        execute!(
+            stdout,
+            cursor::MoveTo(anchor_x, start_row.saturating_add(index as u16)),
+            Print(line)
+        )?;
     }
 
-    println!("\n\n⏰ Time's up!");
+    stdout.flush()
+}
 
-    log_task();
+fn select_duration_interactive() -> io::Result<Option<(u64, u64)>> {
+    let _session = TerminalSession::enter()?;
+    let mut stdout = io::stdout();
+    let options = vec![
+        ("25 minutes (traditional)", Some((POMODORO_DURATION_25, 25))),
+        ("45 minutes (extended)", Some((POMODORO_DURATION_45, 45))),
+        ("Custom duration", None),
+    ];
+    let mut selected = 0usize;
+    let mut status: Option<String> = None;
+
+    loop {
+        render_duration_menu(&mut stdout, &options, selected, status.as_deref())?;
+        status = None;
+
+        if event::poll(Duration::from_millis(200))? {
+            if let Event::Key(key) = event::read()? {
+                if key.kind != KeyEventKind::Press {
+                    continue;
+                }
+                match key.code {
+                    KeyCode::Up => {
+                        if selected == 0 {
+                            selected = options.len() - 1;
+                        } else {
+                            selected -= 1;
+                        }
+                    }
+                    KeyCode::Down => {
+                        selected = (selected + 1) % options.len();
+                    }
+                    KeyCode::Esc => return Ok(None),
+                    KeyCode::Enter => {
+                        if let Some(duration) = options[selected].1 {
+                            return Ok(Some(duration));
+                        } else {
+                            match prompt_custom_duration(&mut stdout)? {
+                                Some(minutes) => return Ok(Some((minutes * 60, minutes))),
+                                None => {
+                                    status = Some("Custom duration canceled.".to_string());
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+fn render_duration_menu(
+    stdout: &mut Stdout,
+    options: &[(&str, Option<(u64, u64)>)],
+    selected: usize,
+    status: Option<&str>,
+) -> io::Result<()> {
+    let (cols, rows) = terminal::size()?;
+    execute!(stdout, cursor::MoveTo(0, 0), Clear(ClearType::All))?;
+
+    let title = "Select Pomodoro duration";
+    let instruction = "Use ↑/↓ to move • Enter to confirm • Esc to cancel";
+    let option_width = options
+        .iter()
+        .map(|(label, _)| label.len() + 2)
+        .max()
+        .unwrap_or(0);
+    let mut block_width = title.len().max(instruction.len()).max(option_width);
+    if let Some(message) = status {
+        block_width = block_width.max(message.len());
+    }
+    if block_width == 0 {
+        block_width = 1;
+    }
+    let anchor_x = cols.saturating_sub(block_width as u16) / 2;
+
+    let title_y = rows / 4;
+    execute!(stdout, cursor::MoveTo(anchor_x, title_y), Print(title))?;
+    let instruction_y = title_y.saturating_add(2);
+    execute!(
+        stdout,
+        cursor::MoveTo(anchor_x, instruction_y),
+        Print(instruction)
+    )?;
+
+    let mut start_row = rows / 2;
+    start_row = start_row.saturating_sub(options.len() as u16 / 2);
+
+    for (index, (label, _)) in options.iter().enumerate() {
+        let prefix = if index == selected { "> " } else { "  " };
+        let line = format!("{}{}", prefix, label);
+        let y = start_row + index as u16;
+        execute!(stdout, cursor::MoveTo(anchor_x, y), Print(line))?;
+    }
+
+    if let Some(message) = status {
+        execute!(
+            stdout,
+            cursor::MoveTo(anchor_x, rows.saturating_sub(2)),
+            Print(message)
+        )?;
+    }
+
+    stdout.flush()
+}
+
+fn prompt_custom_duration(stdout: &mut Stdout) -> io::Result<Option<u64>> {
+    let mut input = String::new();
+    let mut error: Option<String> = None;
+
+    loop {
+        render_custom_prompt(stdout, &input, error.as_deref())?;
+
+        if event::poll(Duration::from_millis(200))? {
+            if let Event::Key(key) = event::read()? {
+                if key.kind != KeyEventKind::Press {
+                    continue;
+                }
+                match key.code {
+                    KeyCode::Esc => return Ok(None),
+                    KeyCode::Backspace => {
+                        input.pop();
+                    }
+                    KeyCode::Enter => match input.trim().parse::<u64>() {
+                        Ok(value) if value > 0 => return Ok(Some(value)),
+                        _ => {
+                            error = Some("Enter a positive number.".to_string());
+                        }
+                    },
+                    KeyCode::Char(c) if c.is_ascii_digit() && input.len() < 4 => {
+                        input.push(c);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+fn render_custom_prompt(stdout: &mut Stdout, input: &str, error: Option<&str>) -> io::Result<()> {
+    let (cols, rows) = terminal::size()?;
+    execute!(stdout, cursor::MoveTo(0, 0), Clear(ClearType::All))?;
+
+    let lines = vec![
+        "Enter custom duration (minutes)".to_string(),
+        format!("> {}", input),
+        "Press Enter to confirm or Esc to go back".to_string(),
+    ];
+    let mut block_width = lines.iter().map(|line| line.len()).max().unwrap_or(1);
+    if let Some(err) = error {
+        block_width = block_width.max(err.len());
+    }
+    let start_row = rows.saturating_sub(lines.len() as u16) / 2;
+    let anchor_x = cols.saturating_sub(block_width as u16) / 2;
+
+    for (index, line) in lines.iter().enumerate() {
+        let y = start_row.saturating_add(index as u16);
+        execute!(stdout, cursor::MoveTo(anchor_x, y), Print(line))?;
+    }
+
+    if let Some(err) = error {
+        execute!(
+            stdout,
+            cursor::MoveTo(
+                anchor_x,
+                start_row
+                    .saturating_add(lines.len() as u16)
+                    .saturating_add(1)
+            ),
+            Print(err)
+        )?;
+    }
+
+    stdout.flush()
+}
+
+fn run_timer_ui(duration_secs: u64, duration_mins: u64) -> io::Result<bool> {
+    let _session = TerminalSession::enter()?;
+    let mut stdout = io::stdout();
+    let start_time = Local::now();
+    let end_time = start_time + chrono::Duration::seconds(duration_secs as i64);
+
+    for remaining in (0..=duration_secs).rev() {
+        render_timer_screen(
+            &mut stdout,
+            remaining,
+            duration_secs,
+            duration_mins,
+            &start_time,
+            &end_time,
+        )?;
+        if remaining == 0 {
+            break;
+        }
+
+        let tick_start = Instant::now();
+        while tick_start.elapsed() < Duration::from_secs(1) {
+            let sleep_slice = Duration::from_millis(50);
+            if event::poll(sleep_slice)? {
+                if let Event::Key(key) = event::read()? {
+                    if key.kind != KeyEventKind::Press {
+                        continue;
+                    }
+                    match key.code {
+                        KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Esc => {
+                            return Ok(false);
+                        }
+                        _ => {}
+                    }
+                }
+            } else {
+                let remaining_wait = Duration::from_secs(1)
+                    .checked_sub(tick_start.elapsed())
+                    .unwrap_or_default();
+                let sleep_for = remaining_wait.min(sleep_slice);
+                if sleep_for.is_zero() {
+                    break;
+                }
+                thread::sleep(sleep_for);
+            }
+        }
+    }
+
+    render_timer_completion(&mut stdout)?;
+    wait_for_enter()?;
+    Ok(true)
+}
+
+fn render_timer_screen(
+    stdout: &mut Stdout,
+    remaining_secs: u64,
+    total_secs: u64,
+    duration_mins: u64,
+    start_time: &chrono::DateTime<Local>,
+    end_time: &chrono::DateTime<Local>,
+) -> io::Result<()> {
+    let (cols, rows) = terminal::size()?;
+    execute!(stdout, cursor::MoveTo(0, 0), Clear(ClearType::All))?;
+
+    let header = format!(
+        "Focus for {} minutes • Started {} • Ends {}",
+        duration_mins,
+        start_time.format("%H:%M"),
+        end_time.format("%H:%M")
+    );
+    let header_x = cols.saturating_sub(header.len() as u16) / 2;
+    execute!(stdout, cursor::MoveTo(header_x, 1), Print(header))?;
+
+    let mins = remaining_secs / 60;
+    let secs = remaining_secs % 60;
+    let timer_lines = build_big_timer_lines(&format!("{:02}:{:02}", mins, secs));
+    let timer_height = timer_lines.len() as u16;
+    let timer_top = rows.saturating_sub(timer_height) / 2;
+    for (index, line) in timer_lines.iter().enumerate() {
+        let x = cols.saturating_sub(line.len() as u16) / 2;
+        execute!(
+            stdout,
+            cursor::MoveTo(x, timer_top.saturating_add(index as u16)),
+            Print(line)
+        )?;
+    }
+
+    let subtitle = format!("Remaining {:02}:{:02} • Press 'q' to cancel", mins, secs);
+    let subtitle_x = cols.saturating_sub(subtitle.len() as u16) / 2;
+    let subtitle_y = rows.saturating_sub(2);
+    execute!(
+        stdout,
+        cursor::MoveTo(subtitle_x, subtitle_y),
+        Print(subtitle)
+    )?;
+
+    let progress = format!(
+        "{:>3} / {:>3} minutes complete",
+        (total_secs - remaining_secs) / 60,
+        total_secs / 60
+    );
+    let progress_x = cols.saturating_sub(progress.len() as u16) / 2;
+    let progress_y = subtitle_y.saturating_sub(2);
+    execute!(
+        stdout,
+        cursor::MoveTo(progress_x, progress_y),
+        Print(progress)
+    )?;
+
+    stdout.flush()
+}
+
+fn render_timer_completion(stdout: &mut Stdout) -> io::Result<()> {
+    let (cols, rows) = terminal::size()?;
+    execute!(stdout, cursor::MoveTo(0, 0), Clear(ClearType::All))?;
+
+    let message = "⏰ Time's up!";
+    let info = "Press Enter to continue";
+    let prompt = "Great job staying focused.";
+
+    let lines = [message, prompt, info];
+    let mut start_row = rows / 2;
+    start_row = start_row.saturating_sub(lines.len() as u16 / 2);
+    for (index, line) in lines.iter().enumerate() {
+        let x = cols.saturating_sub(line.len() as u16) / 2;
+        execute!(
+            stdout,
+            cursor::MoveTo(x, start_row.saturating_add(index as u16)),
+            Print(*line)
+        )?;
+    }
+
+    stdout.flush()
+}
+
+fn wait_for_enter() -> io::Result<()> {
+    loop {
+        if let Event::Key(key) = event::read()? {
+            if key.kind != KeyEventKind::Press {
+                continue;
+            }
+            match key.code {
+                KeyCode::Enter | KeyCode::Char(' ') => break,
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+fn build_big_timer_lines(value: &str) -> Vec<String> {
+    let mut lines = vec![String::new(); 5];
+    for ch in value.chars() {
+        let glyph = match ch {
+            '0'..='9' => &BIG_DIGITS[(ch as u8 - b'0') as usize],
+            ':' => &BIG_COLON,
+            _ => &BIG_SPACE,
+        };
+        for (target, glyph_line) in lines.iter_mut().zip(glyph.iter()) {
+            if !target.is_empty() {
+                target.push(' ');
+            }
+            target.push_str(glyph_line);
+        }
+    }
+    lines
+}
+
+fn start_pomodoro() {
+    println!();
+    match select_duration_interactive() {
+        Ok(Some((duration_secs, duration_mins))) => {
+            match run_timer_ui(duration_secs, duration_mins) {
+                Ok(true) => {
+                    println!("\n🍅 Pomodoro complete! Time to log your work.");
+                    log_task();
+                }
+                Ok(false) => println!("\nPomodoro canceled."),
+                Err(err) => println!("⚠️  Failed to start timer: {}", err),
+            }
+        }
+        Ok(None) => println!("Pomodoro selection canceled."),
+        Err(err) => println!("⚠️  Unable to open interactive menu: {}", err),
+    }
+}
+
+fn wait_for_menu_return() {
+    println!("\nPress Enter to return to the menu...");
+    io::stdout().flush().ok();
+    let mut buffer = String::new();
+    let _ = io::stdin().read_line(&mut buffer);
 }
 
 fn extract_task_references_with_content(text: &str) -> Vec<(String, String)> {
@@ -524,29 +969,35 @@ fn export_to_markdown() {
 
 fn menu() {
     loop {
-        println!("\n--- Pomodoro Logger ---");
-        println!("1. Start Pomodoro");
-        println!("2. View Today's Log");
-        println!("3. Edit All Logs");
-        println!("4. Export to Markdown");
-        println!("5. Exit");
+        let selection = match interactive_main_menu() {
+            Ok(action) => action,
+            Err(err) => {
+                println!("⚠️  Unable to open menu: {}", err);
+                break;
+            }
+        };
 
-        print!("> ");
-        io::stdout().flush().unwrap();
-
-        let mut choice = String::new();
-        io::stdin().read_line(&mut choice).unwrap();
-
-        match choice.trim() {
-            "1" => start_pomodoro(),
-            "2" => view_today(),
-            "3" => edit_log(),
-            "4" => export_to_markdown(),
-            "5" => {
+        match selection {
+            MainMenuAction::StartPomodoro => {
+                start_pomodoro();
+                wait_for_menu_return();
+            }
+            MainMenuAction::ViewToday => {
+                view_today();
+                wait_for_menu_return();
+            }
+            MainMenuAction::EditLogs => {
+                edit_log();
+                wait_for_menu_return();
+            }
+            MainMenuAction::ExportMarkdown => {
+                export_to_markdown();
+                wait_for_menu_return();
+            }
+            MainMenuAction::Exit => {
                 println!("Bye! Keep focusing! 🍅");
                 break;
             }
-            _ => println!("Invalid choice!"),
         }
     }
 }
