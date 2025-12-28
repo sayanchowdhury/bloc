@@ -1,7 +1,7 @@
-// pomolog.rs
+// bloc.rs
 
-use chrono::{Local};
-use serde::{Serialize, Deserialize};
+use chrono::Local;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     env,
@@ -52,7 +52,10 @@ fn annotate_task(task_id: &str, annotation: &str) {
             println!("✅ Annotation added to task {}", task_id);
         }
         Ok(output) => {
-            println!("⚠️  Failed to annotate task: {}", String::from_utf8_lossy(&output.stderr));
+            println!(
+                "⚠️  Failed to annotate task: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
         }
         Err(e) => {
             println!("⚠️  Error running taskwarrior: {}", e);
@@ -151,7 +154,8 @@ fn extract_task_references_with_content(text: &str) -> Vec<(String, String)> {
                     if id_part.chars().all(|c| c.is_ascii_digit()) && !id_part.is_empty() {
                         task_id = Some(id_part.to_string());
                     }
-                } else if after_colon.chars().all(|c| c.is_ascii_digit()) && !after_colon.is_empty() {
+                } else if after_colon.chars().all(|c| c.is_ascii_digit()) && !after_colon.is_empty()
+                {
                     task_id = Some(after_colon.to_string());
                 }
             }
@@ -195,7 +199,10 @@ fn extract_task_references_with_content(text: &str) -> Vec<(String, String)> {
                 let content = task_content.join("\n");
 
                 // Check if we already have this task ID, if so append content
-                if let Some(existing) = task_entries.iter_mut().find(|(existing_id, _)| existing_id == &id) {
+                if let Some(existing) = task_entries
+                    .iter_mut()
+                    .find(|(existing_id, _)| existing_id == &id)
+                {
                     existing.1.push_str("\n\n");
                     existing.1.push_str(&content);
                 } else {
@@ -216,11 +223,15 @@ fn log_task() {
     let mut logs = load_logs();
     let date_str = Local::now().format("%Y-%m-%d").to_string();
 
-    let editor = env::var("EDITOR").unwrap_or_else(|_| "vim".to_string());
+    let editor = env::var("EDITOR").unwrap_or_else(|_| "nvim".to_string());
     let mut temp_file = NamedTempFile::new().expect("Failed to create temp file");
 
     writeln!(temp_file, "# Write what you worked on below.").unwrap();
-    writeln!(temp_file, "# To link to Taskwarrior tasks, use bullet points with task IDs:").unwrap();
+    writeln!(
+        temp_file,
+        "# To link to Taskwarrior tasks, use bullet points with task IDs:"
+    )
+    .unwrap();
     writeln!(temp_file, "#   - [123] task description").unwrap();
     writeln!(temp_file, "#   - task:456 another task description").unwrap();
     writeln!(temp_file, "#   - #789 yet another task").unwrap();
@@ -265,7 +276,11 @@ fn log_task() {
 
     if !task_entries.is_empty() {
         let task_ids: Vec<String> = task_entries.iter().map(|(id, _)| id.clone()).collect();
-        println!("📝 Annotated {} task(s): {}", task_entries.len(), task_ids.join(", "));
+        println!(
+            "📝 Annotated {} task(s): {}",
+            task_entries.len(),
+            task_ids.join(", ")
+        );
     }
 
     let entry = PomodoroEntry {
@@ -281,9 +296,7 @@ fn log_task() {
         },
     };
 
-    logs.entry(date_str)
-        .or_insert_with(Vec::new)
-        .push(entry);
+    logs.entry(date_str).or_insert_with(Vec::new).push(entry);
 
     save_logs(&logs);
     println!("✅ Task logged!");
@@ -348,8 +361,16 @@ fn edit_log() {
     let mut temp_file = NamedTempFile::new().expect("Failed to create temp file");
 
     writeln!(temp_file, "# Editing log for: {}", selected_date).unwrap();
-    writeln!(temp_file, "# Format: [HH:MM] [TASK_ID] Task description (can be multi-line)").unwrap();
-    writeln!(temp_file, "# TASK_ID is optional - leave empty for free-form entries").unwrap();
+    writeln!(
+        temp_file,
+        "# Format: [HH:MM] [TASK_ID] Task description (can be multi-line)"
+    )
+    .unwrap();
+    writeln!(
+        temp_file,
+        "# TASK_ID is optional - leave empty for free-form entries"
+    )
+    .unwrap();
     writeln!(temp_file, "# Separate entries with '---' on its own line").unwrap();
     writeln!(temp_file, "# Lines starting with # will be ignored.").unwrap();
     writeln!(temp_file).unwrap();
@@ -470,7 +491,11 @@ fn edit_log() {
         println!("🗑️  Removed all entries for {}.", selected_date);
     } else {
         logs.insert(selected_date.clone(), new_entries);
-        println!("✅ Updated {} entries for {}.", logs[&selected_date].len(), selected_date);
+        println!(
+            "✅ Updated {} entries for {}.",
+            logs[&selected_date].len(),
+            selected_date
+        );
     }
 
     save_logs(&logs);
@@ -487,7 +512,10 @@ fn export_to_markdown() {
             } else {
                 String::new()
             };
-            content.push_str(&format!("- **[{}]**{} {}\n", entry.time, task_info, entry.task));
+            content.push_str(&format!(
+                "- **[{}]**{} {}\n",
+                entry.time, task_info, entry.task
+            ));
         }
     }
     fs::write("pomodoro_log.md", content).expect("Unable to write markdown file");

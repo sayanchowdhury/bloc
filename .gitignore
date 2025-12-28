@@ -1,3 +1,4 @@
 /target
+*.swp
 pomodoro_log.json
 pomodoro_log.md
