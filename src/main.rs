@@ -43,6 +43,7 @@ struct PomodoroEntry {
     time: String,
     task: String,
     task_id: Option<String>, // Taskwarrior task ID
+    duration_mins: Option<u64>,
 }
 
 type PomodoroLog = HashMap<String, Vec<PomodoroEntry>>;
@@ -551,7 +552,7 @@ fn start_pomodoro() {
             match run_timer_ui(duration_secs, duration_mins) {
                 Ok(true) => {
                     println!("\n🍅 Pomodoro complete! Time to log your work.");
-                    log_task();
+                    log_task(Some(duration_mins));
                 }
                 Ok(false) => println!("\nPomodoro canceled."),
                 Err(err) => println!("⚠️  Failed to start timer: {}", err),
@@ -559,6 +560,18 @@ fn start_pomodoro() {
         }
         Ok(None) => println!("Pomodoro selection canceled."),
         Err(err) => println!("⚠️  Unable to open interactive menu: {}", err),
+    }
+}
+
+fn log_last_slot() {
+    println!();
+    match select_duration_interactive() {
+        Ok(Some((_duration_secs, duration_mins))) => {
+            println!("\n📝 Logging a completed {}-minute slot.", duration_mins);
+            log_task(Some(duration_mins));
+        }
+        Ok(None) => println!("Log-last canceled."),
+        Err(err) => println!("⚠️  Unable to open duration menu: {}", err),
     }
 }
 
@@ -664,7 +677,7 @@ fn extract_task_references_with_content(text: &str) -> Vec<(String, String)> {
     task_entries
 }
 
-fn log_task() {
+fn log_task(duration_mins: Option<u64>) {
     let mut logs = load_logs();
     let date_str = Local::now().format("%Y-%m-%d").to_string();
 
@@ -739,6 +752,7 @@ fn log_task() {
         } else {
             None
         },
+        duration_mins,
     };
 
     logs.entry(date_str).or_insert_with(Vec::new).push(entry);
@@ -754,16 +768,47 @@ fn view_today() {
     if let Some(entries) = logs.get(&date_str) {
         println!("\n📜 Pomodoros for {}:", date_str);
         for (i, entry) in entries.iter().enumerate() {
+            let duration_info = entry
+                .duration_mins
+                .map(|mins| format!(" [{}m]", mins))
+                .unwrap_or_default();
             let task_info = if let Some(ref id) = entry.task_id {
                 format!(" [Task: {}]", id)
             } else {
                 String::new()
             };
-            println!("{}. [{}]{} {}", i + 1, entry.time, task_info, entry.task);
+            println!(
+                "{}. [{}]{}{} {}",
+                i + 1,
+                entry.time,
+                duration_info,
+                task_info,
+                entry.task
+            );
         }
     } else {
         println!("\nNo Pomodoros logged today.");
     }
+}
+
+fn parse_duration_token(token: &str) -> Option<u64> {
+    let trimmed = token.trim();
+    let minutes_part = trimmed.strip_suffix('m')?;
+    if minutes_part.is_empty() || !minutes_part.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    minutes_part.parse::<u64>().ok()
+}
+
+fn parse_bracket_token(input: &str) -> Option<(String, &str)> {
+    let trimmed = input.trim_start();
+    if !trimmed.starts_with('[') {
+        return None;
+    }
+    let end = trimmed.find(']')?;
+    let token = trimmed[1..end].to_string();
+    let rest = &trimmed[end + 1..];
+    Some((token, rest))
 }
 
 fn edit_log() {
@@ -808,12 +853,12 @@ fn edit_log() {
     writeln!(temp_file, "# Editing log for: {}", selected_date).unwrap();
     writeln!(
         temp_file,
-        "# Format: [HH:MM] [TASK_ID] Task description (can be multi-line)"
+        "# Format: [HH:MM] [DURATIONm] [TASK_ID] Task description (can be multi-line)"
     )
     .unwrap();
     writeln!(
         temp_file,
-        "# TASK_ID is optional - leave empty for free-form entries"
+        "# DURATIONm and TASK_ID are optional - leave TASK_ID empty for free-form entries"
     )
     .unwrap();
     writeln!(temp_file, "# Separate entries with '---' on its own line").unwrap();
@@ -821,12 +866,21 @@ fn edit_log() {
     writeln!(temp_file).unwrap();
 
     for (i, entry) in entries.iter().enumerate() {
+        let duration_part = entry
+            .duration_mins
+            .map(|mins| format!(" [{}m]", mins))
+            .unwrap_or_default();
         let task_id_part = if let Some(ref id) = entry.task_id {
             format!(" [{}]", id)
         } else {
             " []".to_string()
         };
-        writeln!(temp_file, "[{}]{} {}", entry.time, task_id_part, entry.task).unwrap();
+        writeln!(
+            temp_file,
+            "[{}]{}{} {}",
+            entry.time, duration_part, task_id_part, entry.task
+        )
+        .unwrap();
         if i < entries.len() - 1 {
             writeln!(temp_file, "---").unwrap();
         }
@@ -868,22 +922,31 @@ fn edit_log() {
                 let time_part = &line[1..time_end];
                 let remaining = &line[time_end + 1..];
 
-                // Check for optional task ID [ID]
-                let (task_id, task_start) = if remaining.trim_start().starts_with('[') {
-                    if let Some(id_end) = remaining.find(']') {
-                        let id_part = &remaining[remaining.find('[').unwrap() + 1..id_end];
-                        let task_id = if id_part.trim().is_empty() {
+                let mut duration_mins = None;
+                let mut task_id = None;
+                let mut task_start = remaining;
+
+                if let Some((token, rest)) = parse_bracket_token(task_start) {
+                    if let Some(mins) = parse_duration_token(&token) {
+                        duration_mins = Some(mins);
+                        task_start = rest;
+                        if let Some((id_token, rest_after)) = parse_bracket_token(task_start) {
+                            task_id = if id_token.trim().is_empty() {
+                                None
+                            } else {
+                                Some(id_token.trim().to_string())
+                            };
+                            task_start = rest_after;
+                        }
+                    } else {
+                        task_id = if token.trim().is_empty() {
                             None
                         } else {
-                            Some(id_part.trim().to_string())
+                            Some(token.trim().to_string())
                         };
-                        (task_id, &remaining[id_end + 1..])
-                    } else {
-                        (None, remaining)
+                        task_start = rest;
                     }
-                } else {
-                    (None, remaining)
-                };
+                }
 
                 let first_line_task = task_start.trim();
 
@@ -919,6 +982,7 @@ fn edit_log() {
                         time: time_part.to_string(),
                         task,
                         task_id,
+                        duration_mins,
                     });
                 }
             } else {
@@ -957,9 +1021,13 @@ fn export_to_markdown() {
             } else {
                 String::new()
             };
+            let duration_info = entry
+                .duration_mins
+                .map(|mins| format!(" ({}m)", mins))
+                .unwrap_or_default();
             content.push_str(&format!(
-                "- **[{}]**{} {}\n",
-                entry.time, task_info, entry.task
+                "- **[{}]**{}{} {}\n",
+                entry.time, duration_info, task_info, entry.task
             ));
         }
     }
@@ -1003,5 +1071,19 @@ fn menu() {
 }
 
 fn main() {
+    let mut args = env::args().skip(1);
+    if let Some(command) = args.next() {
+        match command.as_str() {
+            "log-last" => {
+                log_last_slot();
+                return;
+            }
+            _ => {
+                eprintln!("Unknown command: {}", command);
+                eprintln!("Usage: bloc log-last");
+                return;
+            }
+        }
+    }
     menu();
 }
